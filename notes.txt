@@ -1,0 +1,15 @@
+Smart Salah Times - Version 1.0
+Project: Noman Khan
+Developed by: All Technology Update
+
+Overview:
+Smart Salah Times is a professional, accessibility-focused prayer timing extension designed for Jieshuo Screen Reader. Powered by the Aladhan API, it delivers accurate, real-time daily prayer schedules tailored to your exact geographical location.
+
+Key Features:
+• Automatic Location Detection: Upon launch, the extension automatically scans your device's GPS and network location (with IP fallback) to identify your current city and coordinates accurately.
+• Manual City Search: Easily search and select any city worldwide through Settings > Select City.
+• Customizable Fiqh & Calculation Methods: Supports both Hanafi and Shafi/Maliki/Hanbali Asr timings, along with major global calculation methods including UIS Karachi, ISNA, MWL, Umm Al-Qura, Egyptian General, Tehran, Dubai, and Turkey.
+• Screen Reader Friendly: Built for smooth navigation with clear announcements and full Back gesture support.
+
+Note:
+Ensure your device location (GPS) and internet connection are enabled for the most accurate prayer timings. For feedback or technical support, please use the Feedback or Social Media Support sections from the main menu.
