@@ -1,12 +1,9 @@
-Smart Salah Times - Version 1.2
-Project: Noman Khan
-Developed by: All Technology Update
+What's New in Version 1.3:
 
-What's New in Version 1.2:
-• 14 Melodious Azan Voices: Download and choose from 14 world-famous Azans (Makkah, Madinah, Al-Aqsa, Mishary Rashid, Abdul Basit, Nasser Al-Qatami, Egypt, Turkey, Kuwait, Dubai, Makkah Fajr, Madinah Fajr, Yusuf Islam, and Bosnian Azan). Once downloaded, your chosen Azan is saved offline and set automatically.
-• Global Azan Alert & Stop Dialog: Whenever an Azan starts automatically—even while you are on the home screen or inside another app—an accessible Stop Azan popup dialog appears on screen so you can stop it anytime with one tap.
-• Zero-Hang Background Downloader: Smooth, non-blocking download with live KB progress and automatic backup server fallback so CSR never hangs or crashes.
-• Test / Stop Azan: Test or stop your active Azan directly from the Download & Select Azan menu or Settings.
-• Monthly Offline Cache: Prayer timings for the entire month are saved locally, allowing accurate timings and automatic Azan alerts even when your internet is OFF.
-• Improved Navigation & Back Button: Added [Back] buttons across every menu and fixed the Android Back gesture so you can navigate smoothly without getting stuck.
-• Dedicated Social Media Support: Added a separate section for YouTube, WhatsApp Group, and WhatsApp Channel links.
+• AccessiMind Screen Reader Compatibility Fix: Resolved the 'Http.get Invalid method call / Invalid Parameters' runtime error in AccessiMind SDK during location scanning and API requests so the plugin runs smoothly on both AccessiMind and Jieshuo.
+• Next Prayer Live Countdown: Displays the upcoming Salah name, exact time, and remaining hours and minutes directly on the main screen with automatic minute-by-minute updates.
+• Hijri Islamic Date: Shows today's Hijri calendar date on both the main menu and the Salah timings screen, saved offline for the entire month.
+• Nafl, Sunnah & Makruh Timings: Added Tahajjud (last third of the night), Ishraq, Chasht (Duha), Zawal (Makruh time), and Awwabin timings inside Show Salah Times (works both online and offline).
+• One-Tap Share & Copy Salah Timings: Added Share Salah Timings and Copy Salah Timings buttons so you can copy or share today's complete prayer schedule, Nafl/Sunnah timings, and Islamic date in one tap.
+• Share Auto-Close Bug Fixed: Fixed the issue where the plugin dialog stayed open after tapping Share Salah Timings.
+• Separate What's New & About Sections: Dedicated What's New tab to clearly view version updates and bug fixes.
