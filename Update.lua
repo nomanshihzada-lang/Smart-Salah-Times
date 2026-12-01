@@ -11,8 +11,14 @@ import "android.location.LocationManager"
 import "android.location.Geocoder"
 import "java.util.Locale"
 import "java.net.URLEncoder"
+import "java.io.File"
+import "android.net.ConnectivityManager"
+import "android.content.ClipboardManager"
+import "android.content.ClipData"
 import "android.content.Intent"
 import "android.net.Uri"
+import "android.media.MediaPlayer"
+import "android.media.AudioManager"
 
 local prefs = service.getSharedPreferences("SmartSalahTimeSettings", Context.MODE_PRIVATE)
 local mainDlg
@@ -32,7 +38,738 @@ local function encodeURL(str)
     return URLEncoder.encode(tostring(str), "UTF-8")
 end
 
--- خودکار لوکیشن سکین (GPS/Network + IP Fallback)
+-- Copyable Error Dialog Box
+local function showCopyableError(title, errorDetails)
+    pcall(function()
+        local context = service
+        local scroll = ScrollView(context)
+        local layout = LinearLayout(context)
+        layout.setOrientation(1)
+        layout.setPadding(45, 35, 45, 35)
+        scroll.addView(layout)
+
+        local tv = TextView(context)
+        tv.setText(tostring(errorDetails))
+        tv.setTextSize(15)
+        tv.setTextIsSelectable(true)
+        tv.setFocusable(true)
+        tv.setPadding(0, 10, 0, 25)
+        layout.addView(tv)
+
+        local btnCopy = Button(context)
+        btnCopy.setText("Copy Error")
+        layout.addView(btnCopy)
+
+        local btnClose = Button(context)
+        btnClose.setText("[Back]")
+        layout.addView(btnClose)
+
+        local errDlg = AlertDialog.Builder(context)
+            .setTitle(title or "Error Details")
+            .setView(scroll)
+            .create()
+        errDlg.getWindow().setType(WindowManager.LayoutParams.TYPE_ACCESSIBILITY_OVERLAY)
+        errDlg.setCancelable(true)
+        errDlg.setCanceledOnTouchOutside(false)
+
+        btnCopy.setOnClickListener(function()
+            pcall(function()
+                local cm = context.getSystemService(Context.CLIPBOARD_SERVICE)
+                local clip = ClipData.newPlainText("ErrorLog", tostring(errorDetails))
+                cm.setPrimaryClip(clip)
+                service.speak("Error copied to clipboard.")
+            end)
+        end)
+
+        btnClose.setOnClickListener(function()
+            errDlg.dismiss()
+        end)
+
+        errDlg.show()
+        service.speak("Download error occurred. You can copy the error details.")
+    end)
+end
+
+-- Check Internet Connection
+local function isInternetAvailable()
+    local connected = true
+    pcall(function()
+        local cm = service.getSystemService(Context.CONNECTIVITY_SERVICE)
+        if cm then
+            local netInfo = cm.getActiveNetworkInfo()
+            if netInfo and netInfo.isConnected() then
+                connected = true
+            else
+                connected = false
+            end
+        end
+    end)
+    return connected
+end
+
+-- Zero-Hang Native Async Downloader with Live Progress
+local function downloadAzanSafe(azanName, urlList, savePath, onSuccess)
+    if not isInternetAvailable() then
+        showCopyableError("No Internet Connection", "Please turn on Wi-Fi or mobile data before downloading " .. tostring(azanName) .. ".")
+        return
+    end
+
+    local context = service
+    local layout = LinearLayout(context)
+    layout.setOrientation(1)
+    layout.setPadding(50, 40, 50, 40)
+
+    local statusTv = TextView(context)
+    statusTv.setText("Starting download...\n0 KB received")
+    statusTv.setTextSize(17)
+    statusTv.setFocusable(true)
+    statusTv.setPadding(0, 10, 0, 25)
+    layout.addView(statusTv)
+
+    local btnCancel = Button(context)
+    btnCancel.setText("Cancel")
+    layout.addView(btnCancel)
+
+    local progDlg = AlertDialog.Builder(context)
+        .setTitle("Downloading " .. azanName)
+        .setView(layout)
+        .create()
+    progDlg.getWindow().setType(WindowManager.LayoutParams.TYPE_ACCESSIBILITY_OVERLAY)
+    progDlg.setCancelable(false)
+    progDlg.setCanceledOnTouchOutside(false)
+    progDlg.show()
+
+    local isCancelled = false
+    local isFinished = false
+    local progTicker = Ticker()
+    progTicker.Period = 700
+
+    local function cleanupTicker()
+        pcall(function() progTicker.stop() end)
+    end
+
+    btnCancel.setOnClickListener(function()
+        isCancelled = true
+        cleanupTicker()
+        pcall(function() progDlg.dismiss() end)
+        pcall(function()
+            local f = File(savePath)
+            if f.exists() then f.delete() end
+        end)
+        service.speak("Download cancelled.")
+    end)
+
+    local lastKb = 0
+    progTicker.onTick = function()
+        if isCancelled or isFinished then
+            cleanupTicker()
+            return
+        end
+        pcall(function()
+            local f = File(savePath)
+            if f.exists() then
+                local bytes = f.length()
+                local kb = math.floor(bytes / 1024)
+                if kb ~= lastKb then
+                    lastKb = kb
+                    statusTv.setText("Downloading " .. azanName .. "\nDownloaded: " .. tostring(kb) .. " KB...")
+                end
+            end
+        end)
+    end
+    progTicker.start()
+
+    local headers = {
+        ["User-Agent"] = "Mozilla/5.0 (Linux; Android 14; Mobile) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Mobile Safari/537.36",
+        ["Accept"] = "audio/mpeg, audio/*, */*"
+    }
+
+    local function tryMirror(index)
+        if isCancelled then return end
+        local urlStr = urlList[index]
+        if not urlStr then
+            isFinished = true
+            cleanupTicker()
+            pcall(function() progDlg.dismiss() end)
+            showCopyableError("Download Failed", "All download links failed for " .. tostring(azanName) .. ".\nPlease check your internet connection and try again.")
+            return
+        end
+
+        pcall(function()
+            local f = File(savePath)
+            if f.exists() then f.delete() end
+        end)
+
+        local okCall, callErr = pcall(function()
+            Http.download(urlStr, savePath, nil, headers, function(code, content)
+                if isCancelled then return end
+                local f = File(savePath)
+                local size = f.exists() and f.length() or 0
+
+                if code == 200 and size > 15000 then
+                    isFinished = true
+                    cleanupTicker()
+                    pcall(function() statusTv.setText("Completed: 100% (" .. tostring(math.floor(size / 1024)) .. " KB)") end)
+                    pcall(function() progDlg.dismiss() end)
+                    if onSuccess then onSuccess() end
+                else
+                    pcall(function() if f.exists() then f.delete() end end)
+                    if urlList[index + 1] then
+                        pcall(function() statusTv.setText("Trying backup server...\n0 KB received") end)
+                        tryMirror(index + 1)
+                    else
+                        isFinished = true
+                        cleanupTicker()
+                        pcall(function() progDlg.dismiss() end)
+                        local detail = "Azan Download Failed\n"
+                            .. "Azan: " .. tostring(azanName) .. "\n"
+                            .. "HTTP Status Code: " .. tostring(code) .. "\n"
+                            .. "Bytes Received: " .. tostring(size) .. "\n"
+                            .. "URL: " .. tostring(urlStr)
+                        showCopyableError("Download Error", detail)
+                    end
+                end
+            end)
+        end)
+
+        if not okCall then
+            if urlList[index + 1] then
+                tryMirror(index + 1)
+            else
+                isFinished = true
+                cleanupTicker()
+                pcall(function() progDlg.dismiss() end)
+                showCopyableError("Runtime Error", "Download error:\n" .. tostring(callErr) .. "\nURL: " .. tostring(urlStr))
+            end
+        end
+    end
+
+    tryMirror(1)
+end
+
+-- Safe folder for downloaded Azans
+local function getAzanDir()
+    local dir = service.getFilesDir().getAbsolutePath() .. "/smart_salah_azans"
+    local f = File(dir)
+    if not f.exists() then
+        f.mkdirs()
+    end
+    return dir
+end
+
+-- Default bundled azan.mp3 path inside plugin folder
+local function getBundledAzanPath()
+    local dir = ""
+    if luajava and luajava.luadir then
+        dir = tostring(luajava.luadir)
+    end
+    dir = dir:gsub("/$", "")
+    return dir .. "/azan.mp3"
+end
+
+-- 14 Beautiful Melodious Azans
+local azanList = {
+    {
+        name = "1. Makkah Azan (Masjid Al-Haram)",
+        file = "azan_makkah.mp3",
+        urls = {
+            "https://cdn.aladhan.com/audio/adhans/a1.mp3",
+            "https://archive.org/download/AdhanMakkah/Adhan%20Makkah.mp3"
+        }
+    },
+    {
+        name = "2. Madinah Azan (Masjid An-Nabawi)",
+        file = "azan_madinah.mp3",
+        urls = {
+            "https://cdn.aladhan.com/audio/adhans/a2.mp3",
+            "https://archive.org/download/AdhanMadinah/Adhan%20Madinah.mp3"
+        }
+    },
+    {
+        name = "3. Al-Aqsa Azan (Jerusalem)",
+        file = "azan_aqsa.mp3",
+        urls = {
+            "https://cdn.aladhan.com/audio/adhans/a3.mp3",
+            "https://archive.org/download/AdhanAlAqsa/Adhan%20Al-Aqsa.mp3"
+        }
+    },
+    {
+        name = "4. Mishary Rashid Alafasy Azan",
+        file = "azan_mishary.mp3",
+        urls = {
+            "https://cdn.aladhan.com/audio/adhans/a4.mp3",
+            "https://archive.org/download/AdhanMisharyRashidAlafasy/Adhan%20-%20Mishary%20Rashid%20Alafasy.mp3"
+        }
+    },
+    {
+        name = "5. Abdul Basit Abdul Samad Azan",
+        file = "azan_abdulbasit.mp3",
+        urls = {
+            "https://archive.org/download/AdhanAbdulBasit/Adhan%20-%20Abdul%20Basit.mp3",
+            "https://cdn.aladhan.com/audio/adhans/a7.mp3"
+        }
+    },
+    {
+        name = "6. Nasser Al-Qatami Azan",
+        file = "azan_qatami.mp3",
+        urls = {
+            "https://archive.org/download/AdhanNasserAlQatami/Adhan%20-%20Nasser%20Al%20Qatami.mp3",
+            "https://cdn.aladhan.com/audio/adhans/a1.mp3"
+        }
+    },
+    {
+        name = "7. Egypt Melodious Azan (Cairo)",
+        file = "azan_egypt.mp3",
+        urls = {
+            "https://cdn.aladhan.com/audio/adhans/a7.mp3",
+            "https://archive.org/download/AdhanEgypt/Adhan%20Egypt.mp3"
+        }
+    },
+    {
+        name = "8. Turkey Azan (Istanbul)",
+        file = "azan_turkey.mp3",
+        urls = {
+            "https://archive.org/download/TurkishAdhan/Turkish%20Adhan.mp3",
+            "https://cdn.aladhan.com/audio/adhans/a2.mp3"
+        }
+    },
+    {
+        name = "9. Kuwait Grand Mosque Azan",
+        file = "azan_kuwait.mp3",
+        urls = {
+            "https://archive.org/download/AdhanKuwait/Adhan%20Kuwait.mp3",
+            "https://cdn.aladhan.com/audio/adhans/a4.mp3"
+        }
+    },
+    {
+        name = "10. UAE / Dubai Azan",
+        file = "azan_dubai.mp3",
+        urls = {
+            "https://archive.org/download/AdhanDubai/Adhan%20Dubai.mp3",
+            "https://cdn.aladhan.com/audio/adhans/a1.mp3"
+        }
+    },
+    {
+        name = "11. Makkah Fajr Special Azan",
+        file = "azan_makkah_fajr.mp3",
+        urls = {
+            "https://cdn.aladhan.com/audio/adhans/a9.mp3",
+            "https://archive.org/download/FajrAdhanMakkah/Fajr%20Adhan%20Makkah.mp3"
+        }
+    },
+    {
+        name = "12. Madinah Fajr Special Azan",
+        file = "azan_madinah_fajr.mp3",
+        urls = {
+            "https://archive.org/download/FajrAdhanMadinah/Fajr%20Adhan%20Madinah.mp3",
+            "https://cdn.aladhan.com/audio/adhans/a9.mp3"
+        }
+    },
+    {
+        name = "13. Yusuf Islam Azan",
+        file = "azan_yusuf.mp3",
+        urls = {
+            "https://archive.org/download/AdhanYusufIslam/Adhan%20-%20Yusuf%20Islam.mp3",
+            "https://cdn.aladhan.com/audio/adhans/a3.mp3"
+        }
+    },
+    {
+        name = "14. Bosnian Soulful Azan",
+        file = "azan_bosnia.mp3",
+        urls = {
+            "https://archive.org/download/BosnianAdhan/Bosnian%20Adhan.mp3",
+            "https://cdn.aladhan.com/audio/adhans/a2.mp3"
+        }
+    }
+}
+
+-- Get currently active Azan path
+local function getActiveAzanPath()
+    local selectedPath = getSetting("selectedAzanPath", "")
+    if selectedPath ~= "" and File(selectedPath).exists() then
+        return selectedPath
+    end
+    return getBundledAzanPath()
+end
+
+-- Dismiss Global Azan Stop Dialog if open
+local function dismissAzanStopDialog()
+    pcall(function()
+        if _G.SmartSalahAzanAlertDlg then
+            _G.SmartSalahAzanAlertDlg.dismiss()
+            _G.SmartSalahAzanAlertDlg = nil
+        end
+    end)
+end
+
+-- Azan Play & Stop Functions
+local function stopAzan()
+    dismissAzanStopDialog()
+    pcall(function()
+        if _G.SmartSalahMediaPlayer then
+            if _G.SmartSalahMediaPlayer.isPlaying() then
+                _G.SmartSalahMediaPlayer.stop()
+            end
+            _G.SmartSalahMediaPlayer.release()
+            _G.SmartSalahMediaPlayer = nil
+        end
+    end)
+end
+
+-- Global Overlay Dialog Box when Azan starts (Works on Home Screen or anywhere)
+local function showAzanStopDialog(prayerName)
+    dismissAzanStopDialog()
+    pcall(function()
+        local context = service
+        local layout = LinearLayout(context)
+        layout.setOrientation(1)
+        layout.setPadding(50, 40, 50, 40)
+
+        local city = getSetting("city", "")
+        local msg = "It is time for " .. tostring(prayerName or "Salah") .. " prayer."
+        if city ~= "" and city ~= "Not Set" then
+            msg = msg .. "\nCity: " .. city
+        end
+        msg = msg .. "\n\nAzan is now playing. Tap Stop Azan below to stop it."
+
+        local tv = TextView(context)
+        tv.setText(msg)
+        tv.setTextSize(17)
+        tv.setFocusable(true)
+        tv.setPadding(0, 10, 0, 25)
+        layout.addView(tv)
+
+        local btnStop = Button(context)
+        btnStop.setText("Stop Azan")
+        layout.addView(btnStop)
+
+        local alertDlg = AlertDialog.Builder(context)
+            .setTitle("Smart Salah Times - Azan Alert")
+            .setView(layout)
+            .create()
+        alertDlg.getWindow().setType(WindowManager.LayoutParams.TYPE_ACCESSIBILITY_OVERLAY)
+        alertDlg.setCancelable(false)
+        alertDlg.setCanceledOnTouchOutside(false)
+        alertDlg.setOnKeyListener(DialogInterface.OnKeyListener{
+            onKey=function(d, k, ev)
+                if k == 4 and ev.getAction() == 1 then
+                    stopAzan()
+                    service.speak("Azan stopped.")
+                    return true
+                end
+                return false
+            end
+        })
+
+        btnStop.setOnClickListener(function()
+            stopAzan()
+            service.speak("Azan stopped.")
+        end)
+
+        _G.SmartSalahAzanAlertDlg = alertDlg
+        alertDlg.show()
+    end)
+end
+
+local function playAzan(prayerName, showOverlay)
+    stopAzan()
+    local path = getActiveAzanPath()
+    local f = File(path)
+    if f.exists() then
+        local ok, err = pcall(function()
+            local mp = MediaPlayer()
+            mp.setAudioStreamType(AudioManager.STREAM_MUSIC)
+            mp.setDataSource(path)
+            mp.prepare()
+            mp.start()
+            mp.setOnCompletionListener(MediaPlayer.OnCompletionListener{
+                onCompletion = function(player)
+                    dismissAzanStopDialog()
+                    pcall(function()
+                        player.release()
+                        if _G.SmartSalahMediaPlayer == player then
+                            _G.SmartSalahMediaPlayer = nil
+                        end
+                    end)
+                end
+            })
+            _G.SmartSalahMediaPlayer = mp
+            if showOverlay then
+                showAzanStopDialog(prayerName)
+            end
+        end)
+        if not ok then
+            showCopyableError("Audio Playback Error", "Failed to play Azan file:\n" .. tostring(err) .. "\nPath: " .. tostring(path))
+        end
+    else
+        service.speak("It is time for " .. (prayerName or "Salah") .. " prayer. Please download an Azan from Settings.")
+    end
+end
+
+-- Download & Select Azan Menu
+local function openAzanMenu()
+    local dir = getAzanDir()
+    local currentPath = getActiveAzanPath()
+    local items = {}
+
+    table.insert(items, "Test / Stop Active Azan")
+
+    for i, az in ipairs(azanList) do
+        local fullPath = dir .. "/" .. az.file
+        local exists = File(fullPath).exists()
+        local status = exists and " [Downloaded]" or " [Tap to Download]"
+        if fullPath == currentPath then
+            status = " [Active]"
+        end
+        table.insert(items, az.name .. status)
+    end
+
+    local bundledPath = getBundledAzanPath()
+    if File(bundledPath).exists() then
+        local bStatus = (bundledPath == currentPath) and " [Active]" or " [Local]"
+        table.insert(items, "Default Bundled Azan" .. bStatus)
+    end
+
+    table.insert(items, "[Back]")
+
+    local layout = {ListView, id="azanListView", layout_width="fill", layout_height="fill"}
+    local dlg = LuaDialog(service)
+    dlg.View = loadlayout(layout)
+    azanListView.adapter = SingleLineAdapter(service, String(items))
+    dlg.setTitle("Download & Select Azan (14 Voices)")
+    dlg.setCanceledOnTouchOutside(false)
+    dlg.setOnKeyListener(DialogInterface.OnKeyListener{
+        onKey=function(d, k, ev)
+            if k == 4 and ev.getAction() == 1 then
+                dlg.dismiss()
+                openSettings()
+                return true
+            end
+            return false
+        end
+    })
+    dlg.show()
+
+    azanListView.onItemClick = function(l, v, pos)
+        local txt = tostring(v.Text)
+        if txt == "[Back]" then
+            dlg.dismiss()
+            openSettings()
+            return
+        end
+
+        if txt == "Test / Stop Active Azan" then
+            if _G.SmartSalahMediaPlayer and _G.SmartSalahMediaPlayer.isPlaying() then
+                stopAzan()
+                service.speak("Azan stopped.")
+            else
+                service.speak("Playing active Azan.")
+                playAzan("Test", false)
+            end
+            return
+        end
+
+        if string.find(txt, "Default Bundled Azan") then
+            saveSetting("selectedAzanPath", bundledPath)
+            saveSetting("selectedAzanName", "Default Bundled Azan")
+            service.speak("Default Bundled Azan selected.")
+            dlg.dismiss()
+            openAzanMenu()
+            return
+        end
+
+        local az = azanList[pos]
+        if not az then return end
+
+        local savePath = dir .. "/" .. az.file
+        if File(savePath).exists() then
+            saveSetting("selectedAzanPath", savePath)
+            saveSetting("selectedAzanName", az.name)
+            service.speak(az.name .. " is now set as your Azan.")
+            dlg.dismiss()
+            openAzanMenu()
+        else
+            service.speak("Downloading " .. az.name)
+            downloadAzanSafe(az.name, az.urls, savePath, function()
+                saveSetting("selectedAzanPath", savePath)
+                saveSetting("selectedAzanName", az.name)
+                service.speak(az.name .. " downloaded and automatically set.")
+                dlg.dismiss()
+                openAzanMenu()
+            end)
+        end
+    end
+end
+
+-- Helper: Convert 24h to 12h
+local function to12h(t)
+    local h, m = tostring(t):match("(%d%d):(%d%d)")
+    if not h or not m then return tostring(t) end
+    h = tonumber(h)
+    local s = h >= 12 and "PM" or "AM"
+    h = h % 12
+    h = h == 0 and 12 or h
+    return string.format("%02d:%s %s", h, m, s)
+end
+
+-- Helper: Unique cache signature for current settings
+local function getCacheSignature()
+    local ym = os.date("%Y-%m")
+    local city = getSetting("city", "Not Set")
+    local country = getSetting("country", "Pakistan")
+    local method = getSetting("method", "1")
+    local school = getSetting("school", "1")
+    local useCoords = getSetting("useCoords", "false")
+    local lat = getSetting("lat", "")
+    local lon = getSetting("lon", "")
+    if useCoords == "true" and lat ~= "" and lon ~= "" then
+        return ym .. "|" .. lat .. "," .. lon .. "|" .. method .. "|" .. school
+    else
+        return ym .. "|" .. city .. "," .. country .. "|" .. method .. "|" .. school
+    end
+end
+
+-- Get today's timings from Offline Cache
+local function getTodayTimingsFromCache()
+    local raw = getSetting("monthlyCache", "")
+    if raw == "" then return nil end
+    local ok, result = pcall(function()
+        local root = JSONObject(raw)
+        local ym = os.date("%Y-%m")
+        if root.optString("monthKey", "") ~= ym then
+            return nil
+        end
+        local days = root.optJSONObject("days")
+        if not days then return nil end
+        local todayDay = os.date("%d")
+        local todayObj = days.optJSONObject(todayDay)
+        if not todayObj then return nil end
+        return {
+            Fajr = todayObj.optString("Fajr", ""),
+            Sunrise = todayObj.optString("Sunrise", ""),
+            Dhuhr = todayObj.optString("Dhuhr", ""),
+            Asr = todayObj.optString("Asr", ""),
+            Maghrib = todayObj.optString("Maghrib", ""),
+            Isha = todayObj.optString("Isha", "")
+        }
+    end)
+    if ok then return result end
+    return nil
+end
+
+-- Download Monthly Timings and Save to Offline Cache
+local function fetchMonthlyCache(silent, callback)
+    if not isInternetAvailable() then
+        if not silent then service.speak("No internet connection.") end
+        if callback then callback(false) end
+        return
+    end
+
+    local year = os.date("%Y")
+    local month = os.date("%m")
+    local city = getSetting("city", "Not Set")
+    local country = getSetting("country", "Pakistan")
+    local method = getSetting("method", "1")
+    local school = getSetting("school", "1")
+    local useCoords = getSetting("useCoords", "false")
+    local lat = getSetting("lat", "")
+    local lon = getSetting("lon", "")
+
+    if city == "Not Set" and (lat == "" or lon == "") then
+        if callback then callback(false) end
+        return
+    end
+
+    local url
+    if useCoords == "true" and lat ~= "" and lon ~= "" then
+        url = "https://api.aladhan.com/v1/calendar/" .. year .. "/" .. month .. "?latitude=" .. encodeURL(lat) .. "&longitude=" .. encodeURL(lon) .. "&method=" .. method .. "&school=" .. school
+    else
+        url = "https://api.aladhan.com/v1/calendarByCity/" .. year .. "/" .. month .. "?city=" .. encodeURL(city) .. "&country=" .. encodeURL(country) .. "&method=" .. method .. "&school=" .. school
+    end
+
+    if not silent then
+        service.speak("Updating monthly offline Salah timings, please wait.")
+    end
+
+    Http.get(url, function(code, content)
+        if code == 200 and content then
+            local ok = pcall(function()
+                local json = JSONObject(content)
+                local dataArr = json.getJSONArray("data")
+                local daysObj = JSONObject()
+                for i = 0, dataArr.length() - 1 do
+                    local dayItem = dataArr.getJSONObject(i)
+                    local gDate = dayItem.getJSONObject("date").getJSONObject("gregorian")
+                    local dayNum = gDate.getString("day")
+                    local t = dayItem.getJSONObject("timings")
+                    local clean = JSONObject()
+                    clean.put("Fajr", t.getString("Fajr"):match("(%d%d:%d%d)") or "")
+                    clean.put("Sunrise", t.getString("Sunrise"):match("(%d%d:%d%d)") or "")
+                    clean.put("Dhuhr", t.getString("Dhuhr"):match("(%d%d:%d%d)") or "")
+                    clean.put("Asr", t.getString("Asr"):match("(%d%d:%d%d)") or "")
+                    clean.put("Maghrib", t.getString("Maghrib"):match("(%d%d:%d%d)") or "")
+                    clean.put("Isha", t.getString("Isha"):match("(%d%d:%d%d)") or "")
+                    daysObj.put(dayNum, clean)
+                end
+                local root = JSONObject()
+                root.put("monthKey", year .. "-" .. month)
+                root.put("signature", getCacheSignature())
+                root.put("days", daysObj)
+                saveSetting("monthlyCache", root.toString())
+                saveSetting("cacheSignature", getCacheSignature())
+            end)
+            if ok then
+                if not silent then service.speak("Monthly offline timings saved.") end
+                if callback then callback(true) end
+                return
+            end
+        end
+        if not silent then service.speak("Could not update monthly cache. Check internet.") end
+        if callback then callback(false) end
+    end)
+end
+
+-- Background Auto-Azan Checker (Works Online & Offline + Opens Global Stop Dialog)
+local function startAzanBackgroundService()
+    if _G.SmartSalahAzanTicker then
+        pcall(function() _G.SmartSalahAzanTicker.stop() end)
+        _G.SmartSalahAzanTicker = nil
+    end
+
+    if getSetting("autoAzan", "true") ~= "true" then
+        return
+    end
+
+    local ticker = Ticker()
+    ticker.Period = 20000
+    ticker.onTick = function()
+        if getSetting("autoAzan", "true") ~= "true" then
+            pcall(function() ticker.stop() end)
+            return
+        end
+        local timings = getTodayTimingsFromCache()
+        if not timings then return end
+
+        local nowHM = os.date("%H:%M")
+        local todayStr = os.date("%Y-%m-%d")
+        local prayers = {"Fajr", "Dhuhr", "Asr", "Maghrib", "Isha"}
+
+        for _, pName in ipairs(prayers) do
+            if timings[pName] == nowHM then
+                local trigKey = todayStr .. "_" .. pName
+                if getSetting("lastAzanTriggered", "") ~= trigKey then
+                    saveSetting("lastAzanTriggered", trigKey)
+                    playAzan(pName, true)
+                end
+                break
+            end
+        end
+    end
+    ticker.start()
+    _G.SmartSalahAzanTicker = ticker
+end
+
+-- Automatic Location Scan (GPS/Network + IP Fallback)
 local function scanLocation(callback)
     service.speak("Scanning your current location, please wait.")
     local lat, lon = nil, nil
@@ -77,11 +814,12 @@ local function scanLocation(callback)
             saveSetting("city", city)
             saveSetting("country", country or "Pakistan")
             service.speak("Location detected: " .. city)
+            fetchMonthlyCache(true, nil)
             if callback then callback(true, city, country or "") end
             return
-        else
+        elseif isInternetAvailable() then
             local revUrl = "https://nominatim.openstreetmap.org/reverse?format=json&lat=" .. lat .. "&lon=" .. lon
-            Http.get(revUrl, nil, "UTF-8", {["User-Agent"]="SmartSalahTimes/1.0"}, function(code, content)
+            Http.get(revUrl, nil, "UTF-8", {["User-Agent"]="SmartSalahTimes/1.2"}, function(code, content)
                 if code == 200 and content then
                     pcall(function()
                         local j = JSONObject(content)
@@ -99,38 +837,44 @@ local function scanLocation(callback)
                 end
                 local finalCity = getSetting("city", "Current Location")
                 service.speak("Location detected: " .. finalCity)
+                fetchMonthlyCache(true, nil)
                 if callback then callback(true, finalCity, getSetting("country", "")) end
             end)
             return
         end
     end
 
-    -- اگر GPS سے لوکیشن نہ ملے تو IP کے ذریعے سکین کریں
-    Http.get("https://ipwho.is/", nil, "UTF-8", {["User-Agent"]="SmartSalahTimes/1.0"}, function(code, content)
-        if code == 200 and content then
-            local j = JSONObject(content)
-            if j.optBoolean("success") then
-                local city = j.optString("city", "Unknown")
-                local country = j.optString("country", "Unknown")
-                local ipLat = tostring(j.optDouble("latitude", 0))
-                local ipLon = tostring(j.optDouble("longitude", 0))
-                saveSetting("city", city)
-                saveSetting("country", country)
-                if ipLat ~= "0" and ipLon ~= "0" then
-                    saveSetting("lat", ipLat)
-                    saveSetting("lon", ipLon)
-                    saveSetting("useCoords", "true")
-                else
-                    saveSetting("useCoords", "false")
+    if isInternetAvailable() then
+        Http.get("https://ipwho.is/", nil, "UTF-8", {["User-Agent"]="SmartSalahTimes/1.2"}, function(code, content)
+            if code == 200 and content then
+                local j = JSONObject(content)
+                if j.optBoolean("success") then
+                    local city = j.optString("city", "Unknown")
+                    local country = j.optString("country", "Unknown")
+                    local ipLat = tostring(j.optDouble("latitude", 0))
+                    local ipLon = tostring(j.optDouble("longitude", 0))
+                    saveSetting("city", city)
+                    saveSetting("country", country)
+                    if ipLat ~= "0" and ipLon ~= "0" then
+                        saveSetting("lat", ipLat)
+                        saveSetting("lon", ipLon)
+                        saveSetting("useCoords", "true")
+                    else
+                        saveSetting("useCoords", "false")
+                    end
+                    service.speak("Location detected: " .. city)
+                    fetchMonthlyCache(true, nil)
+                    if callback then callback(true, city, country) end
+                    return
                 end
-                service.speak("Location detected: " .. city)
-                if callback then callback(true, city, country) end
-                return
             end
-        end
-        service.speak("Unable to detect location automatically. Please check GPS or internet.")
+            service.speak("Unable to detect location. Using saved city.")
+            if callback then callback(false, getSetting("city", "Not Set"), getSetting("country", "")) end
+        end)
+    else
+        service.speak("Offline mode. Using saved city.")
         if callback then callback(false, getSetting("city", "Not Set"), getSetting("country", "")) end
-    end)
+    end
 end
 
 local function selectOption(title, key, options, values)
@@ -159,97 +903,79 @@ local function selectOption(title, key, options, values)
         end
         saveSetting(key, values[pos + 1])
         service.speak(options[pos + 1] .. " Selected")
+        fetchMonthlyCache(true, nil)
     end
     dlg.show()
+end
+
+local function displayTimingsDialog(timings, city, country)
+    mainDlg.hide()
+    local items = {
+        "City: " .. city .. (country ~= "" and (", " .. country) or ""),
+        "Fajr: " .. to12h(timings.Fajr),
+        "Sunrise: " .. to12h(timings.Sunrise),
+        "Dhuhr: " .. to12h(timings.Dhuhr),
+        "Asr: " .. to12h(timings.Asr),
+        "Maghrib: " .. to12h(timings.Maghrib),
+        "Isha: " .. to12h(timings.Isha),
+        "[Back]"
+    }
+
+    local layout = {ListView, id="timeList", layout_width="fill", layout_height="fill"}
+    local dlg = LuaDialog(service)
+    dlg.View = loadlayout(layout)
+    timeList.adapter = SingleLineAdapter(service, String(items))
+    dlg.setTitle("Smart Salah Times - " .. city)
+    dlg.setCanceledOnTouchOutside(false)
+    dlg.setOnKeyListener(DialogInterface.OnKeyListener{
+        onKey=function(d, k, ev)
+            if k == 4 and ev.getAction() == 1 then
+                dlg.dismiss()
+                mainDlg.show()
+                return true
+            end
+            return false
+        end
+    })
+    dlg.show()
+    timeList.onItemClick = function(l, v, p)
+        if p == #items - 1 then
+            dlg.dismiss()
+            mainDlg.show()
+        end
+    end
 end
 
 local function showTimes()
     local city = getSetting("city", "Not Set")
     local country = getSetting("country", "Pakistan")
-    local method = getSetting("method", "1")
-    local school = getSetting("school", "1")
-    local useCoords = getSetting("useCoords", "false")
-    local lat = getSetting("lat", "")
-    local lon = getSetting("lon", "")
+    local cached = getTodayTimingsFromCache()
+
+    if cached and getSetting("cacheSignature", "") == getCacheSignature() then
+        displayTimingsDialog(cached, city, country)
+        return
+    end
+
+    if not isInternetAvailable() then
+        if cached then
+            service.speak("Offline mode. Showing saved timings.")
+            displayTimingsDialog(cached, city, country)
+        else
+            service.speak("No internet connection and no offline timings saved. Please connect to internet once.")
+        end
+        return
+    end
 
     service.speak("Loading " .. city .. " Salah times.")
-
-    local isFetched = false
-    local isTimedOut = false
-    local timer = Ticker()
-    timer.Period = 10000
-    timer.onTick = function()
-        timer.stop()
-        if not isFetched then
-            isTimedOut = true
-            service.speak("Connection timeout. Process stopped.")
-            mainDlg.show()
-        end
-    end
-    timer.start()
-
-    local url
-    if useCoords == "true" and lat ~= "" and lon ~= "" then
-        url = "https://api.aladhan.com/v1/timings?latitude=" .. encodeURL(lat) .. "&longitude=" .. encodeURL(lon) .. "&method=" .. method .. "&school=" .. school
-    else
-        url = "https://api.aladhan.com/v1/timingsByCity?city=" .. encodeURL(city) .. "&country=" .. encodeURL(country) .. "&method=" .. method .. "&school=" .. school
-    end
-
-    Http.get(url, function(code, content)
-        if isTimedOut then return end
-        isFetched = true
-        timer.stop()
-        if code == 200 then
-            mainDlg.hide()
-            local json = JSONObject(content)
-            local data = json.getJSONObject("data")
-            local timings = data.getJSONObject("timings")
-
-            local function to12h(t)
-                local h, m = t:match("(%d%d):(%d%d)")
-                h = tonumber(h)
-                local s = h >= 12 and "PM" or "AM"
-                h = h % 12
-                h = h == 0 and 12 or h
-                return string.format("%02d:%s %s", h, m, s)
-            end
-
-            local items = {
-                "City: " .. city .. (country ~= "" and (", " .. country) or ""),
-                "Fajr: " .. to12h(timings.getString("Fajr")),
-                "Sunrise: " .. to12h(timings.getString("Sunrise")),
-                "Dhuhr: " .. to12h(timings.getString("Dhuhr")),
-                "Asr: " .. to12h(timings.getString("Asr")),
-                "Maghrib: " .. to12h(timings.getString("Maghrib")),
-                "Isha: " .. to12h(timings.getString("Isha")),
-                "[Back]"
-            }
-
-            local layout = {ListView, id="timeList", layout_width="fill", layout_height="fill"}
-            local dlg = LuaDialog(service)
-            dlg.View = loadlayout(layout)
-            timeList.adapter = SingleLineAdapter(service, String(items))
-            dlg.setTitle("Smart Salah Times - " .. city)
-            dlg.setCanceledOnTouchOutside(false)
-            dlg.setOnKeyListener(DialogInterface.OnKeyListener{
-                onKey=function(d, k, ev)
-                    if k == 4 and ev.getAction() == 1 then
-                        dlg.dismiss()
-                        mainDlg.show()
-                        return true
-                    end
-                    return false
-                end
-            })
-            dlg.show()
-            timeList.onItemClick = function(l, v, p)
-                if p == #items - 1 then
-                    dlg.dismiss()
-                    mainDlg.show()
-                end
-            end
+    fetchMonthlyCache(true, function(ok)
+        local fresh = getTodayTimingsFromCache()
+        if ok and fresh then
+            displayTimingsDialog(fresh, city, country)
+        elseif cached then
+            service.speak("Showing saved offline timings.")
+            displayTimingsDialog(cached, city, country)
         else
-            service.speak("Network error or invalid city name. Please check your settings and internet connection.")
+            service.speak("Network error and no offline timings saved. Please check your internet connection.")
         end
     end)
 end
@@ -259,8 +985,14 @@ openSettings = function()
     local methods = {["1"]="UIS Karachi", ["2"]="ISNA", ["3"]="MWL", ["4"]="Umm Al-Qura", ["5"]="Egyptian General", ["7"]="Tehran", ["8"]="Dubai", ["13"]="Turkey"}
     local methodIdx = getSetting("method", "1")
     local methodName = methods[methodIdx] or "Unknown"
+    local azanStatus = getSetting("autoAzan", "true") == "true" and "ON" or "OFF"
+    local activeAzanName = getSetting("selectedAzanName", "Default")
 
     local items = {
+        "Auto Azan (Current: " .. azanStatus .. ")",
+        "Download & Select Azan (Current: " .. activeAzanName .. ")",
+        "Test / Stop Azan",
+        "Refresh Monthly Offline Cache",
         "Select City (Current: " .. getSetting("city", "Not Set") .. ")",
         "Set Fiqh (Current: " .. schoolName .. ")",
         "Set Method (Current: " .. methodName .. ")",
@@ -294,6 +1026,43 @@ openSettings = function()
             mainDlg.show()
             return
         end
+
+        if string.find(txt, "Auto Azan") then
+            local cur = getSetting("autoAzan", "true") == "true"
+            if cur then
+                saveSetting("autoAzan", "false")
+                stopAzan()
+                if _G.SmartSalahAzanTicker then
+                    pcall(function() _G.SmartSalahAzanTicker.stop() end)
+                    _G.SmartSalahAzanTicker = nil
+                end
+                service.speak("Auto Azan turned OFF")
+            else
+                saveSetting("autoAzan", "true")
+                startAzanBackgroundService()
+                service.speak("Auto Azan turned ON")
+            end
+            dlg.dismiss()
+            openSettings()
+            return
+        elseif string.find(txt, "Download & Select Azan") then
+            dlg.dismiss()
+            openAzanMenu()
+            return
+        elseif string.find(txt, "Test / Stop Azan") then
+            if _G.SmartSalahMediaPlayer and _G.SmartSalahMediaPlayer.isPlaying() then
+                stopAzan()
+                service.speak("Azan stopped")
+            else
+                service.speak("Playing active Azan")
+                playAzan("Test", true)
+            end
+            return
+        elseif string.find(txt, "Refresh Monthly Offline Cache") then
+            fetchMonthlyCache(false, nil)
+            return
+        end
+
         dlg.dismiss()
 
         if string.find(txt, "Select City") then
@@ -408,6 +1177,7 @@ openSettings = function()
                     saveSetting("useCoords", "false")
                 end
                 service.speak("Selected: " .. full)
+                fetchMonthlyCache(true, nil)
             end
             cityDlg.show()
         elseif string.find(txt, "Set Fiqh") then
@@ -429,7 +1199,7 @@ local function openUrl(url, label)
     service.startActivity(intent)
 end
 
--- الگ سوشل میڈیا سپورٹ سیکشن
+-- Social Media Support Section
 local function showSocialMedia()
     local items = {
         "YouTube Channel: All Technology Updates",
@@ -476,7 +1246,7 @@ local function showSocialMedia()
     end
 end
 
--- اباؤٹ سیکشن (مکمل ایک جگہ، پروفیشنل انگلش میں اور بیک جیسچر فکس کے ساتھ)
+-- About Section (What's New in Version 1.2)
 local function showAbout()
     local context = service
     local scroll = ScrollView(context)
@@ -485,21 +1255,18 @@ local function showAbout()
     layout.setPadding(50, 40, 50, 40)
     scroll.addView(layout)
 
-    local aboutText = [[Smart Salah Times - Version 1.0
+    local aboutText = [[Smart Salah Times - Version 1.2
 Project: Noman Khan
 Developed by: All Technology Update
 
-Overview:
-Smart Salah Times is a professional, accessibility-focused prayer timing extension designed for Jieshuo Screen Reader. Powered by the Aladhan API, it delivers accurate, real-time daily prayer schedules tailored to your exact geographical location.
-
-Key Features:
-• Automatic Location Detection: Upon launch, the extension automatically scans your device's GPS and network location (with IP fallback) to identify your current city and coordinates accurately.
-• Manual City Search: Easily search and select any city worldwide through Settings > Select City.
-• Customizable Fiqh & Calculation Methods: Supports both Hanafi and Shafi/Maliki/Hanbali Asr timings, along with major global calculation methods including UIS Karachi, ISNA, MWL, Umm Al-Qura, Egyptian General, Tehran, Dubai, and Turkey.
-• Screen Reader Friendly: Built for smooth navigation with clear announcements and full Back gesture support.
-
-Note:
-Ensure your device location (GPS) and internet connection are enabled for the most accurate prayer timings. For feedback or technical support, please use the Feedback or Social Media Support sections from the main menu.]]
+What's New in Version 1.2:
+• 14 Melodious Azan Voices: Download and choose from 14 world-famous Azans (Makkah, Madinah, Al-Aqsa, Mishary Rashid, Abdul Basit, Nasser Al-Qatami, Egypt, Turkey, Kuwait, Dubai, Makkah Fajr, Madinah Fajr, Yusuf Islam, and Bosnian Azan). Once downloaded, your chosen Azan is saved offline and set automatically.
+• Global Azan Alert & Stop Dialog: Whenever an Azan starts automatically—even while you are on the home screen or inside another app—an accessible Stop Azan popup dialog appears on screen so you can stop it anytime with one tap.
+• Zero-Hang Background Downloader: Smooth, non-blocking download with live KB progress and automatic backup server fallback so CSR never hangs or crashes.
+• Test / Stop Azan: Test or stop your active Azan directly from the Download & Select Azan menu or Settings.
+• Monthly Offline Cache: Prayer timings for the entire month are saved locally, allowing accurate timings and automatic Azan alerts even when your internet is OFF.
+• Improved Navigation & Back Button: Added [Back] buttons across every menu and fixed the Android Back gesture so you can navigate smoothly without getting stuck.
+• Dedicated Social Media Support: Added a separate section for YouTube, WhatsApp Group, and WhatsApp Channel links.]]
 
     local tv = TextView(context)
     tv.setText(aboutText)
@@ -512,7 +1279,7 @@ Ensure your device location (GPS) and internet connection are enabled for the mo
     btnBack.setText("[Back]")
     layout.addView(btnBack)
 
-    local dlg = AlertDialog.Builder(context).setTitle("About - Smart Salah Times").setView(scroll).create()
+    local dlg = AlertDialog.Builder(context).setTitle("About - Version 1.2").setView(scroll).create()
     dlg.getWindow().setType(WindowManager.LayoutParams.TYPE_ACCESSIBILITY_OVERLAY)
     dlg.setCancelable(true)
     dlg.setCanceledOnTouchOutside(false)
@@ -535,7 +1302,7 @@ Ensure your device location (GPS) and internet connection are enabled for the mo
     dlg.show()
 end
 
--- فیڈ بیک سیکشن
+-- Feedback Section
 local function showFeedback()
     local context = service
     local scroll = ScrollView(context)
@@ -607,7 +1374,7 @@ updateMainMenu = function()
     local currentCity = getSetting("city", "Scanning...")
     local mainItems = {
         "Smart Salah Times",
-        "Version 1.0",
+        "Version 1.2",
         "Developed by All Technology Update",
         "Current City: " .. currentCity,
         "Show Salah Times",
@@ -624,7 +1391,10 @@ end
 updateMainMenu()
 mainDlg.show()
 
--- پلگ ان شروع ہوتے ہی خودکار لوکیشن سکین
+-- Start Background Auto-Azan Service
+startAzanBackgroundService()
+
+-- Auto Location Scan on Launch
 scanLocation(function(ok, city, country)
     updateMainMenu()
 end)
