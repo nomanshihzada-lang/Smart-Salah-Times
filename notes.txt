@@ -1,15 +1,12 @@
-Smart Salah Times - Version 1.0
+Smart Salah Times - Version 1.2
 Project: Noman Khan
 Developed by: All Technology Update
 
-Overview:
-Smart Salah Times is a professional, accessibility-focused prayer timing extension designed for Jieshuo Screen Reader. Powered by the Aladhan API, it delivers accurate, real-time daily prayer schedules tailored to your exact geographical location.
-
-Key Features:
-• Automatic Location Detection: Upon launch, the extension automatically scans your device's GPS and network location (with IP fallback) to identify your current city and coordinates accurately.
-• Manual City Search: Easily search and select any city worldwide through Settings > Select City.
-• Customizable Fiqh & Calculation Methods: Supports both Hanafi and Shafi/Maliki/Hanbali Asr timings, along with major global calculation methods including UIS Karachi, ISNA, MWL, Umm Al-Qura, Egyptian General, Tehran, Dubai, and Turkey.
-• Screen Reader Friendly: Built for smooth navigation with clear announcements and full Back gesture support.
-
-Note:
-Ensure your device location (GPS) and internet connection are enabled for the most accurate prayer timings. For feedback or technical support, please use the Feedback or Social Media Support sections from the main menu.
+What's New in Version 1.2:
+• 14 Melodious Azan Voices: Download and choose from 14 world-famous Azans (Makkah, Madinah, Al-Aqsa, Mishary Rashid, Abdul Basit, Nasser Al-Qatami, Egypt, Turkey, Kuwait, Dubai, Makkah Fajr, Madinah Fajr, Yusuf Islam, and Bosnian Azan). Once downloaded, your chosen Azan is saved offline and set automatically.
+• Global Azan Alert & Stop Dialog: Whenever an Azan starts automatically—even while you are on the home screen or inside another app—an accessible Stop Azan popup dialog appears on screen so you can stop it anytime with one tap.
+• Zero-Hang Background Downloader: Smooth, non-blocking download with live KB progress and automatic backup server fallback so CSR never hangs or crashes.
+• Test / Stop Azan: Test or stop your active Azan directly from the Download & Select Azan menu or Settings.
+• Monthly Offline Cache: Prayer timings for the entire month are saved locally, allowing accurate timings and automatic Azan alerts even when your internet is OFF.
+• Improved Navigation & Back Button: Added [Back] buttons across every menu and fixed the Android Back gesture so you can navigate smoothly without getting stuck.
+• Dedicated Social Media Support: Added a separate section for YouTube, WhatsApp Group, and WhatsApp Channel links.
