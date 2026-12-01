@@ -10,6 +10,7 @@ import "android.view.Gravity"
 import "android.location.LocationManager"
 import "android.location.Geocoder"
 import "java.util.Locale"
+import "java.util.HashMap"
 import "java.net.URLEncoder"
 import "java.io.File"
 import "android.net.ConnectivityManager"
@@ -36,6 +37,31 @@ end
 local function encodeURL(str)
     if not str then return "" end
     return URLEncoder.encode(tostring(str), "UTF-8")
+end
+
+-- Universal Http.get wrapper compatible with both AccessiMind SDK and Jieshuo (CSR)
+local function safeHttpGet(url, headersTable, callback)
+    if headersTable then
+        local map = HashMap()
+        for k, v in pairs(headersTable) do
+            map.put(tostring(k), tostring(v))
+        end
+        local ok = pcall(function()
+            Http.get(url, map, function(code, content)
+                if callback then callback(code, content) end
+            end)
+        end)
+        if ok then return end
+    end
+
+    local okSimple = pcall(function()
+        Http.get(url, function(code, content)
+            if callback then callback(code, content) end
+        end)
+    end)
+    if not okSimple and callback then
+        callback(-1, "Http.get failed")
+    end
 end
 
 -- Copyable Error Dialog Box
@@ -179,10 +205,9 @@ local function downloadAzanSafe(azanName, urlList, savePath, onSuccess)
     end
     progTicker.start()
 
-    local headers = {
-        ["User-Agent"] = "Mozilla/5.0 (Linux; Android 14; Mobile) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Mobile Safari/537.36",
-        ["Accept"] = "audio/mpeg, audio/*, */*"
-    }
+    local headersMap = HashMap()
+    headersMap.put("User-Agent", "Mozilla/5.0 (Linux; Android 14; Mobile) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Mobile Safari/537.36")
+    headersMap.put("Accept", "audio/mpeg, audio/*, */*")
 
     local function tryMirror(index)
         if isCancelled then return end
@@ -200,37 +225,45 @@ local function downloadAzanSafe(azanName, urlList, savePath, onSuccess)
             if f.exists() then f.delete() end
         end)
 
-        local okCall, callErr = pcall(function()
-            Http.download(urlStr, savePath, nil, headers, function(code, content)
-                if isCancelled then return end
-                local f = File(savePath)
-                local size = f.exists() and f.length() or 0
+        local function handleDownloadResult(code, content)
+            if isCancelled then return end
+            local f = File(savePath)
+            local size = f.exists() and f.length() or 0
 
-                if code == 200 and size > 15000 then
+            if code == 200 and size > 15000 then
+                isFinished = true
+                cleanupTicker()
+                pcall(function() statusTv.setText("Completed: 100% (" .. tostring(math.floor(size / 1024)) .. " KB)") end)
+                pcall(function() progDlg.dismiss() end)
+                if onSuccess then onSuccess() end
+            else
+                pcall(function() if f.exists() then f.delete() end end)
+                if urlList[index + 1] then
+                    pcall(function() statusTv.setText("Trying backup server...\n0 KB received") end)
+                    tryMirror(index + 1)
+                else
                     isFinished = true
                     cleanupTicker()
-                    pcall(function() statusTv.setText("Completed: 100% (" .. tostring(math.floor(size / 1024)) .. " KB)") end)
                     pcall(function() progDlg.dismiss() end)
-                    if onSuccess then onSuccess() end
-                else
-                    pcall(function() if f.exists() then f.delete() end end)
-                    if urlList[index + 1] then
-                        pcall(function() statusTv.setText("Trying backup server...\n0 KB received") end)
-                        tryMirror(index + 1)
-                    else
-                        isFinished = true
-                        cleanupTicker()
-                        pcall(function() progDlg.dismiss() end)
-                        local detail = "Azan Download Failed\n"
-                            .. "Azan: " .. tostring(azanName) .. "\n"
-                            .. "HTTP Status Code: " .. tostring(code) .. "\n"
-                            .. "Bytes Received: " .. tostring(size) .. "\n"
-                            .. "URL: " .. tostring(urlStr)
-                        showCopyableError("Download Error", detail)
-                    end
+                    local detail = "Azan Download Failed\n"
+                        .. "Azan: " .. tostring(azanName) .. "\n"
+                        .. "HTTP Status Code: " .. tostring(code) .. "\n"
+                        .. "Bytes Received: " .. tostring(size) .. "\n"
+                        .. "URL: " .. tostring(urlStr)
+                    showCopyableError("Download Error", detail)
                 end
-            end)
+            end
+        end
+
+        local okCall, callErr = pcall(function()
+            Http.download(urlStr, savePath, headersMap, handleDownloadResult)
         end)
+
+        if not okCall then
+            okCall, callErr = pcall(function()
+                Http.download(urlStr, savePath, handleDownloadResult)
+            end)
+        end
 
         if not okCall then
             if urlList[index + 1] then
@@ -612,6 +645,91 @@ local function to12h(t)
     return string.format("%02d:%s %s", h, m, s)
 end
 
+-- Helper: Parse HH:MM to total minutes from midnight
+local function toMinutes(t)
+    local h, m = tostring(t):match("(%d%d):(%d%d)")
+    if not h or not m then return nil end
+    return tonumber(h) * 60 + tonumber(m)
+end
+
+-- Helper: Convert total minutes (wrapping 24h) back to HH:MM 24h string
+local function fromMinutes24(totalMins)
+    local m = totalMins % 1440
+    if m < 0 then m = m + 1440 end
+    local h = math.floor(m / 60)
+    local min = m % 60
+    return string.format("%02d:%02d", h, min)
+end
+
+-- Helper: Calculate Nafl & Sunnah timings (Tahajjud, Ishraq, Chasht, Zawal, Awwabin)
+local function calculateExtraTimings(timings)
+    local fajrM = toMinutes(timings.Fajr)
+    local sunriseM = toMinutes(timings.Sunrise)
+    local dhuhrM = toMinutes(timings.Dhuhr)
+    local maghribM = toMinutes(timings.Maghrib)
+    local ishaM = toMinutes(timings.Isha)
+
+    -- Tahajjud: Last 1/3 of the night (Maghrib to Fajr) until Fajr
+    local tahajjudStr = "N/A"
+    if timings.Lastthird and timings.Lastthird ~= "" then
+        tahajjudStr = to12h(timings.Lastthird) .. " to " .. to12h(timings.Fajr)
+    elseif maghribM and fajrM then
+        local nightDuration = (1440 - maghribM) + fajrM
+        local lastThirdStart = maghribM + math.floor((nightDuration * 2) / 3)
+        tahajjudStr = to12h(fromMinutes24(lastThirdStart)) .. " to " .. to12h(timings.Fajr)
+    end
+
+    -- Ishraq: 15 minutes after Sunrise
+    local ishraqStr = "N/A"
+    local ishraqStartM = nil
+    if sunriseM then
+        ishraqStartM = sunriseM + 15
+        ishraqStr = to12h(fromMinutes24(ishraqStartM))
+    end
+
+    -- Zawal (Makruh Time): 10 minutes before Dhuhr until Dhuhr
+    local zawalStr = "N/A"
+    local zawalStartM = nil
+    if dhuhrM then
+        zawalStartM = dhuhrM - 10
+        zawalStr = to12h(fromMinutes24(zawalStartM)) .. " to " .. to12h(timings.Dhuhr)
+    end
+
+    -- Chasht (Duha): After Ishraq until Zawal starts
+    local chashtStr = "N/A"
+    if ishraqStartM and zawalStartM then
+        chashtStr = to12h(fromMinutes24(ishraqStartM + 5)) .. " to " .. to12h(fromMinutes24(zawalStartM))
+    end
+
+    -- Awwabin: 15 minutes after Maghrib until Isha
+    local awwabinStr = "N/A"
+    if maghribM and ishaM then
+        awwabinStr = to12h(fromMinutes24(maghribM + 15)) .. " to " .. to12h(timings.Isha)
+    end
+
+    return {
+        Tahajjud = tahajjudStr,
+        Ishraq = ishraqStr,
+        Chasht = chashtStr,
+        Zawal = zawalStr,
+        Awwabin = awwabinStr
+    }
+end
+
+-- Helper: Format minutes into human readable duration (e.g., 1h 45m)
+local function formatDuration(mins)
+    if mins <= 0 then return "Now" end
+    local h = math.floor(mins / 60)
+    local m = mins % 60
+    if h > 0 and m > 0 then
+        return tostring(h) .. "h " .. tostring(m) .. "m"
+    elseif h > 0 then
+        return tostring(h) .. "h"
+    else
+        return tostring(m) .. "m"
+    end
+end
+
 -- Helper: Unique cache signature for current settings
 local function getCacheSignature()
     local ym = os.date("%Y-%m")
@@ -629,7 +747,7 @@ local function getCacheSignature()
     end
 end
 
--- Get today's timings from Offline Cache
+-- Get today's timings & Hijri date from Offline Cache
 local function getTodayTimingsFromCache()
     local raw = getSetting("monthlyCache", "")
     if raw == "" then return nil end
@@ -650,14 +768,52 @@ local function getTodayTimingsFromCache()
             Dhuhr = todayObj.optString("Dhuhr", ""),
             Asr = todayObj.optString("Asr", ""),
             Maghrib = todayObj.optString("Maghrib", ""),
-            Isha = todayObj.optString("Isha", "")
+            Isha = todayObj.optString("Isha", ""),
+            Lastthird = todayObj.optString("Lastthird", ""),
+            Hijri = todayObj.optString("Hijri", "")
         }
     end)
     if ok then return result end
     return nil
 end
 
--- Download Monthly Timings and Save to Offline Cache
+-- Calculate Next Prayer & Remaining Countdown
+local function getNextPrayerSummary()
+    local timings = getTodayTimingsFromCache()
+    if not timings then
+        return "Next Salah: Syncing schedule..."
+    end
+
+    local nowH = tonumber(os.date("%H"))
+    local nowM = tonumber(os.date("%M"))
+    local nowTotal = nowH * 60 + nowM
+
+    local order = {
+        {name = "Fajr", time = timings.Fajr},
+        {name = "Dhuhr", time = timings.Dhuhr},
+        {name = "Asr", time = timings.Asr},
+        {name = "Maghrib", time = timings.Maghrib},
+        {name = "Isha", time = timings.Isha}
+    }
+
+    for _, p in ipairs(order) do
+        local pMin = toMinutes(p.time)
+        if pMin and pMin > nowTotal then
+            local diff = pMin - nowTotal
+            return "Next Salah: " .. p.name .. " at " .. to12h(p.time) .. " (in " .. formatDuration(diff) .. ")"
+        end
+    end
+
+    local fajrMin = toMinutes(timings.Fajr)
+    if fajrMin then
+        local diff = (1440 - nowTotal) + fajrMin
+        return "Next Salah: Fajr at " .. to12h(timings.Fajr) .. " (in " .. formatDuration(diff) .. ")"
+    end
+
+    return "Next Salah: Fajr"
+end
+
+-- Download Monthly Timings & Hijri Dates and Save to Offline Cache
 local function fetchMonthlyCache(silent, callback)
     if not isInternetAvailable() then
         if not silent then service.speak("No internet connection.") end
@@ -691,7 +847,7 @@ local function fetchMonthlyCache(silent, callback)
         service.speak("Updating monthly offline Salah timings, please wait.")
     end
 
-    Http.get(url, function(code, content)
+    safeHttpGet(url, {["User-Agent"]="SmartSalahTimes/1.3"}, function(code, content)
         if code == 200 and content then
             local ok = pcall(function()
                 local json = JSONObject(content)
@@ -699,8 +855,24 @@ local function fetchMonthlyCache(silent, callback)
                 local daysObj = JSONObject()
                 for i = 0, dataArr.length() - 1 do
                     local dayItem = dataArr.getJSONObject(i)
-                    local gDate = dayItem.getJSONObject("date").getJSONObject("gregorian")
+                    local dateObj = dayItem.getJSONObject("date")
+                    local gDate = dateObj.getJSONObject("gregorian")
                     local dayNum = gDate.getString("day")
+
+                    local hijriStr = ""
+                    pcall(function()
+                        local hDate = dateObj.optJSONObject("hijri")
+                        if hDate then
+                            local hDay = hDate.optString("day", "")
+                            local hMonthObj = hDate.optJSONObject("month")
+                            local hMonth = hMonthObj and hMonthObj.optString("en", "") or ""
+                            local hYear = hDate.optString("year", "")
+                            if hDay ~= "" and hMonth ~= "" then
+                                hijriStr = hDay .. " " .. hMonth .. " " .. hYear .. " AH"
+                            end
+                        end
+                    end)
+
                     local t = dayItem.getJSONObject("timings")
                     local clean = JSONObject()
                     clean.put("Fajr", t.getString("Fajr"):match("(%d%d:%d%d)") or "")
@@ -709,6 +881,8 @@ local function fetchMonthlyCache(silent, callback)
                     clean.put("Asr", t.getString("Asr"):match("(%d%d:%d%d)") or "")
                     clean.put("Maghrib", t.getString("Maghrib"):match("(%d%d:%d%d)") or "")
                     clean.put("Isha", t.getString("Isha"):match("(%d%d:%d%d)") or "")
+                    clean.put("Lastthird", (t.has("Lastthird") and t.getString("Lastthird"):match("(%d%d:%d%d)")) or "")
+                    clean.put("Hijri", hijriStr)
                     daysObj.put(dayNum, clean)
                 end
                 local root = JSONObject()
@@ -719,6 +893,11 @@ local function fetchMonthlyCache(silent, callback)
                 saveSetting("cacheSignature", getCacheSignature())
             end)
             if ok then
+                pcall(function()
+                    if mainDlg and mainDlg.isShowing() then
+                        updateMainMenu()
+                    end
+                end)
                 if not silent then service.speak("Monthly offline timings saved.") end
                 if callback then callback(true) end
                 return
@@ -729,28 +908,35 @@ local function fetchMonthlyCache(silent, callback)
     end)
 end
 
--- Background Auto-Azan Checker (Works Online & Offline + Opens Global Stop Dialog)
+-- Background Auto-Azan Checker & Live Countdown Updater
 local function startAzanBackgroundService()
     if _G.SmartSalahAzanTicker then
         pcall(function() _G.SmartSalahAzanTicker.stop() end)
         _G.SmartSalahAzanTicker = nil
     end
 
-    if getSetting("autoAzan", "true") ~= "true" then
-        return
-    end
-
+    local lastMinuteChecked = ""
     local ticker = Ticker()
     ticker.Period = 20000
     ticker.onTick = function()
+        local nowHM = os.date("%H:%M")
+
+        if nowHM ~= lastMinuteChecked then
+            lastMinuteChecked = nowHM
+            pcall(function()
+                if mainDlg and mainDlg.isShowing() then
+                    updateMainMenu()
+                end
+            end)
+        end
+
         if getSetting("autoAzan", "true") ~= "true" then
-            pcall(function() ticker.stop() end)
             return
         end
+
         local timings = getTodayTimingsFromCache()
         if not timings then return end
 
-        local nowHM = os.date("%H:%M")
         local todayStr = os.date("%Y-%m-%d")
         local prayers = {"Fajr", "Dhuhr", "Asr", "Maghrib", "Isha"}
 
@@ -769,7 +955,7 @@ local function startAzanBackgroundService()
     _G.SmartSalahAzanTicker = ticker
 end
 
--- Automatic Location Scan (GPS/Network + IP Fallback)
+-- Automatic Location Scan (GPS/Network + IP Fallback - Fixed for AccessiMind & Jieshuo)
 local function scanLocation(callback)
     service.speak("Scanning your current location, please wait.")
     local lat, lon = nil, nil
@@ -814,12 +1000,13 @@ local function scanLocation(callback)
             saveSetting("city", city)
             saveSetting("country", country or "Pakistan")
             service.speak("Location detected: " .. city)
-            fetchMonthlyCache(true, nil)
-            if callback then callback(true, city, country or "") end
+            fetchMonthlyCache(true, function()
+                if callback then callback(true, city, country or "") end
+            end)
             return
         elseif isInternetAvailable() then
-            local revUrl = "https://nominatim.openstreetmap.org/reverse?format=json&lat=" .. lat .. "&lon=" .. lon
-            Http.get(revUrl, nil, "UTF-8", {["User-Agent"]="SmartSalahTimes/1.2"}, function(code, content)
+            local revUrl = "https://nominatim.openstreetmap.org/reverse?format=json&lat=" .. encodeURL(lat) .. "&lon=" .. encodeURL(lon)
+            safeHttpGet(revUrl, {["User-Agent"]="SmartSalahTimes/1.3"}, function(code, content)
                 if code == 200 and content then
                     pcall(function()
                         local j = JSONObject(content)
@@ -837,15 +1024,16 @@ local function scanLocation(callback)
                 end
                 local finalCity = getSetting("city", "Current Location")
                 service.speak("Location detected: " .. finalCity)
-                fetchMonthlyCache(true, nil)
-                if callback then callback(true, finalCity, getSetting("country", "")) end
+                fetchMonthlyCache(true, function()
+                    if callback then callback(true, finalCity, getSetting("country", "")) end
+                end)
             end)
             return
         end
     end
 
     if isInternetAvailable() then
-        Http.get("https://ipwho.is/", nil, "UTF-8", {["User-Agent"]="SmartSalahTimes/1.2"}, function(code, content)
+        safeHttpGet("https://ipwho.is/", {["User-Agent"]="SmartSalahTimes/1.3"}, function(code, content)
             if code == 200 and content then
                 local j = JSONObject(content)
                 if j.optBoolean("success") then
@@ -863,8 +1051,9 @@ local function scanLocation(callback)
                         saveSetting("useCoords", "false")
                     end
                     service.speak("Location detected: " .. city)
-                    fetchMonthlyCache(true, nil)
-                    if callback then callback(true, city, country) end
+                    fetchMonthlyCache(true, function()
+                        if callback then callback(true, city, country) end
+                    end)
                     return
                 end
             end
@@ -908,18 +1097,88 @@ local function selectOption(title, key, options, values)
     dlg.show()
 end
 
+-- Build formatted Salah Timings text for Share & Copy (Includes Nafl & Sunnah timings)
+local function buildSalahShareText(timings, city, country)
+    local locationLine = city .. (country ~= "" and (", " .. country) or "")
+    local hijriLine = (timings.Hijri and timings.Hijri ~= "") and ("\nIslamic Date: " .. timings.Hijri) or ""
+    local gregDate = os.date("%d %b %Y")
+    local extra = calculateExtraTimings(timings)
+
+    return "🕌 *Smart Salah Times*\n"
+        .. "📍 Location: " .. locationLine .. "\n"
+        .. "📅 Date: " .. gregDate .. hijriLine .. "\n\n"
+        .. "*Obligatory & Daily Timings:*\n"
+        .. "• Fajr: " .. to12h(timings.Fajr) .. "\n"
+        .. "• Sunrise: " .. to12h(timings.Sunrise) .. "\n"
+        .. "• Dhuhr: " .. to12h(timings.Dhuhr) .. "\n"
+        .. "• Asr: " .. to12h(timings.Asr) .. "\n"
+        .. "• Maghrib: " .. to12h(timings.Maghrib) .. "\n"
+        .. "• Isha: " .. to12h(timings.Isha) .. "\n\n"
+        .. "*Nafl, Sunnah & Makruh Timings:*\n"
+        .. "• Tahajjud: " .. extra.Tahajjud .. "\n"
+        .. "• Ishraq: " .. extra.Ishraq .. "\n"
+        .. "• Chasht (Duha): " .. extra.Chasht .. "\n"
+        .. "• Zawal (Makruh): " .. extra.Zawal .. "\n"
+        .. "• Awwabin: " .. extra.Awwabin .. "\n\n"
+        .. "Shared via Smart Salah Times (All Technology Update)"
+end
+
+-- Copy Today's Salah Timings to Clipboard
+local function copySalahTimings(timings, city, country)
+    local textToCopy = buildSalahShareText(timings, city, country)
+    pcall(function()
+        local cm = service.getSystemService(Context.CLIPBOARD_SERVICE)
+        local clip = ClipData.newPlainText("SalahTimings", textToCopy)
+        cm.setPrimaryClip(clip)
+        service.speak("Salah timings copied to clipboard.")
+    end)
+end
+
+-- Share Today's Salah Timings & Close App Dialogs Cleanly
+local function shareSalahTimings(timings, city, country, timingsDlg)
+    local shareText = buildSalahShareText(timings, city, country)
+    pcall(function()
+        if timingsDlg then timingsDlg.dismiss() end
+        if mainDlg then mainDlg.dismiss() end
+        service.speak("Sharing Salah timings.")
+        local sendIntent = Intent(Intent.ACTION_SEND)
+        sendIntent.setType("text/plain")
+        sendIntent.putExtra(Intent.EXTRA_SUBJECT, "Salah Timings - " .. city)
+        sendIntent.putExtra(Intent.EXTRA_TEXT, shareText)
+        local chooser = Intent.createChooser(sendIntent, "Share Salah Timings")
+        chooser.setFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+        service.startActivity(chooser)
+    end)
+end
+
 local function displayTimingsDialog(timings, city, country)
     mainDlg.hide()
+    local extra = calculateExtraTimings(timings)
+
     local items = {
         "City: " .. city .. (country ~= "" and (", " .. country) or ""),
-        "Fajr: " .. to12h(timings.Fajr),
-        "Sunrise: " .. to12h(timings.Sunrise),
-        "Dhuhr: " .. to12h(timings.Dhuhr),
-        "Asr: " .. to12h(timings.Asr),
-        "Maghrib: " .. to12h(timings.Maghrib),
-        "Isha: " .. to12h(timings.Isha),
-        "[Back]"
+        "Gregorian Date: " .. os.date("%d %b %Y")
     }
+
+    if timings.Hijri and timings.Hijri ~= "" then
+        table.insert(items, "Islamic Date: " .. timings.Hijri)
+    end
+
+    table.insert(items, "Fajr: " .. to12h(timings.Fajr))
+    table.insert(items, "Sunrise: " .. to12h(timings.Sunrise))
+    table.insert(items, "Dhuhr: " .. to12h(timings.Dhuhr))
+    table.insert(items, "Asr: " .. to12h(timings.Asr))
+    table.insert(items, "Maghrib: " .. to12h(timings.Maghrib))
+    table.insert(items, "Isha: " .. to12h(timings.Isha))
+    table.insert(items, "--- Nafl & Sunnah Timings ---")
+    table.insert(items, "Tahajjud: " .. extra.Tahajjud)
+    table.insert(items, "Ishraq: " .. extra.Ishraq)
+    table.insert(items, "Chasht (Duha): " .. extra.Chasht)
+    table.insert(items, "Zawal (Makruh Time): " .. extra.Zawal)
+    table.insert(items, "Awwabin: " .. extra.Awwabin)
+    table.insert(items, "Share Salah Timings")
+    table.insert(items, "Copy Salah Timings")
+    table.insert(items, "[Back]")
 
     local layout = {ListView, id="timeList", layout_width="fill", layout_height="fill"}
     local dlg = LuaDialog(service)
@@ -939,9 +1198,14 @@ local function displayTimingsDialog(timings, city, country)
     })
     dlg.show()
     timeList.onItemClick = function(l, v, p)
-        if p == #items - 1 then
+        local txt = tostring(v.Text)
+        if txt == "[Back]" then
             dlg.dismiss()
             mainDlg.show()
+        elseif txt == "Share Salah Timings" then
+            shareSalahTimings(timings, city, country, dlg)
+        elseif txt == "Copy Salah Timings" then
+            copySalahTimings(timings, city, country)
         end
     end
 end
@@ -1032,10 +1296,6 @@ openSettings = function()
             if cur then
                 saveSetting("autoAzan", "false")
                 stopAzan()
-                if _G.SmartSalahAzanTicker then
-                    pcall(function() _G.SmartSalahAzanTicker.stop() end)
-                    _G.SmartSalahAzanTicker = nil
-                end
                 service.speak("Auto Azan turned OFF")
             else
                 saveSetting("autoAzan", "true")
@@ -1075,7 +1335,7 @@ openSettings = function()
             local function loadCities(q, append)
                 if not append then offset = 0 end
                 local url = "https://geocoding-api.open-meteo.com/v1/search?name="..encodeURL(q).."&count=50&language=en&format=json"
-                Http.get(url, function(c, content)
+                safeHttpGet(url, {["User-Agent"]="SmartSalahTimes/1.3"}, function(c, content)
                     if c == 200 and content ~= nil and content:sub(1,1) == "{" then
                         local j = JSONObject(content)
                         if j.has("results") and not j.isNull("results") then
@@ -1246,7 +1506,60 @@ local function showSocialMedia()
     end
 end
 
--- About Section (What's New in Version 1.2)
+-- Separate What's New Section (Version 1.3 Only - Includes AccessiMind SDK Bug Fix)
+local function showWhatsNew()
+    local context = service
+    local scroll = ScrollView(context)
+    local layout = LinearLayout(context)
+    layout.setOrientation(1)
+    layout.setPadding(50, 40, 50, 40)
+    scroll.addView(layout)
+
+    local whatsNewText = [[What's New in Version 1.3:
+
+• AccessiMind Screen Reader Compatibility Fix: Resolved the 'Http.get Invalid method call / Invalid Parameters' runtime error in AccessiMind SDK during location scanning and API requests so the plugin runs smoothly on both AccessiMind and Jieshuo.
+• Next Prayer Live Countdown: Displays the upcoming Salah name, exact time, and remaining hours and minutes directly on the main screen with automatic minute-by-minute updates.
+• Hijri Islamic Date: Shows today's Hijri calendar date on both the main menu and the Salah timings screen, saved offline for the entire month.
+• Nafl, Sunnah & Makruh Timings: Added Tahajjud (last third of the night), Ishraq, Chasht (Duha), Zawal (Makruh time), and Awwabin timings inside Show Salah Times (works both online and offline).
+• One-Tap Share & Copy Salah Timings: Added Share Salah Timings and Copy Salah Timings buttons so you can copy or share today's complete prayer schedule, Nafl/Sunnah timings, and Islamic date in one tap.
+• Share Auto-Close Bug Fixed: Fixed the issue where the plugin dialog stayed open after tapping Share Salah Timings.
+• Separate What's New & About Sections: Dedicated What's New tab to clearly view version updates and bug fixes.]]
+
+    local tv = TextView(context)
+    tv.setText(whatsNewText)
+    tv.setTextSize(16)
+    tv.setPadding(0, 10, 0, 20)
+    tv.setFocusable(true)
+    layout.addView(tv)
+
+    local btnBack = Button(context)
+    btnBack.setText("[Back]")
+    layout.addView(btnBack)
+
+    local dlg = AlertDialog.Builder(context).setTitle("What's New - Version 1.3").setView(scroll).create()
+    dlg.getWindow().setType(WindowManager.LayoutParams.TYPE_ACCESSIBILITY_OVERLAY)
+    dlg.setCancelable(true)
+    dlg.setCanceledOnTouchOutside(false)
+    dlg.setOnKeyListener(DialogInterface.OnKeyListener{
+        onKey=function(d, k, ev)
+            if k == 4 and ev.getAction() == 1 then
+                dlg.dismiss()
+                mainDlg.show()
+                return true
+            end
+            return false
+        end
+    })
+
+    btnBack.setOnClickListener(function()
+        dlg.dismiss()
+        mainDlg.show()
+    end)
+
+    dlg.show()
+end
+
+-- Separate About Section (Credits & Overview)
 local function showAbout()
     local context = service
     local scroll = ScrollView(context)
@@ -1255,18 +1568,14 @@ local function showAbout()
     layout.setPadding(50, 40, 50, 40)
     scroll.addView(layout)
 
-    local aboutText = [[Smart Salah Times - Version 1.2
-Project: Noman Khan
-Developed by: All Technology Update
+    local aboutText = [[Smart Salah Times - Version 1.3
 
-What's New in Version 1.2:
-• 14 Melodious Azan Voices: Download and choose from 14 world-famous Azans (Makkah, Madinah, Al-Aqsa, Mishary Rashid, Abdul Basit, Nasser Al-Qatami, Egypt, Turkey, Kuwait, Dubai, Makkah Fajr, Madinah Fajr, Yusuf Islam, and Bosnian Azan). Once downloaded, your chosen Azan is saved offline and set automatically.
-• Global Azan Alert & Stop Dialog: Whenever an Azan starts automatically—even while you are on the home screen or inside another app—an accessible Stop Azan popup dialog appears on screen so you can stop it anytime with one tap.
-• Zero-Hang Background Downloader: Smooth, non-blocking download with live KB progress and automatic backup server fallback so CSR never hangs or crashes.
-• Test / Stop Azan: Test or stop your active Azan directly from the Download & Select Azan menu or Settings.
-• Monthly Offline Cache: Prayer timings for the entire month are saved locally, allowing accurate timings and automatic Azan alerts even when your internet is OFF.
-• Improved Navigation & Back Button: Added [Back] buttons across every menu and fixed the Android Back gesture so you can navigate smoothly without getting stuck.
-• Dedicated Social Media Support: Added a separate section for YouTube, WhatsApp Group, and WhatsApp Channel links.]]
+Overview:
+Smart Salah Times is an accessible, lightweight Islamic prayer timings and Auto-Azan plugin designed for Jieshuo and AccessiMind Screen Readers. It provides accurate daily prayer schedules, Nafl & Sunnah prayer timings, Hijri calendar dates, automatic location detection, offline monthly caching, and downloadable melodious Azans with global background alerts.
+
+Credits:
+Project: Noman Khan
+Developed by: All Technology Update]]
 
     local tv = TextView(context)
     tv.setText(aboutText)
@@ -1279,7 +1588,7 @@ What's New in Version 1.2:
     btnBack.setText("[Back]")
     layout.addView(btnBack)
 
-    local dlg = AlertDialog.Builder(context).setTitle("About - Version 1.2").setView(scroll).create()
+    local dlg = AlertDialog.Builder(context).setTitle("About - Smart Salah Times").setView(scroll).create()
     dlg.getWindow().setType(WindowManager.LayoutParams.TYPE_ACCESSIBILITY_OVERLAY)
     dlg.setCancelable(true)
     dlg.setCanceledOnTouchOutside(false)
@@ -1372,15 +1681,22 @@ mainDlg.setOnKeyListener(DialogInterface.OnKeyListener{
 
 updateMainMenu = function()
     local currentCity = getSetting("city", "Scanning...")
+    local nextSalahText = getNextPrayerSummary()
+    local cached = getTodayTimingsFromCache()
+    local hijriText = (cached and cached.Hijri and cached.Hijri ~= "") and cached.Hijri or "Loading Islamic date..."
+
     local mainItems = {
         "Smart Salah Times",
-        "Version 1.2",
+        "Version 1.3",
         "Developed by All Technology Update",
         "Current City: " .. currentCity,
+        "Islamic Date: " .. hijriText,
+        nextSalahText,
         "Show Salah Times",
         "Scan Location Again",
         "Settings",
         "Social Media Support",
+        "What's New",
         "About",
         "Feedback",
         "[Back]"
@@ -1391,7 +1707,7 @@ end
 updateMainMenu()
 mainDlg.show()
 
--- Start Background Auto-Azan Service
+-- Start Background Auto-Azan Service & Live Countdown
 startAzanBackgroundService()
 
 -- Auto Location Scan on Launch
@@ -1414,6 +1730,9 @@ mainList.onItemClick = function(l, v, pos)
         mainDlg.hide()
     elseif txt == "Social Media Support" then
         showSocialMedia()
+        mainDlg.hide()
+    elseif txt == "What's New" then
+        showWhatsNew()
         mainDlg.hide()
     elseif txt == "About" then
         showAbout()
